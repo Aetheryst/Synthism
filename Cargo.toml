@@ -22,6 +22,7 @@ path = "src/bin/synthism-cli.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "5"
+discord-rich-presence = "0.2"
 eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 lofty = "0.21"
