@@ -5,7 +5,17 @@ use std::path::PathBuf;
 use eframe::egui;
 
 fn main() {
-    let db_path = match std::env::args().nth(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if synthism::app_identity::is_register_identity_arg(&args) {
+        synthism::app_identity::init();
+        return;
+    }
+
+    // Claim the AppUserModelID before any window is created so the Windows
+    // media flyout resolves the Start Menu shortcut and shows "Synthism".
+    synthism::app_identity::init();
+
+    let db_path = match args.into_iter().next() {
         Some(arg) if !arg.starts_with('-') => PathBuf::from(arg),
         _ => synthism::config::default_db_path(),
     };

@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const USER_AGENT: &str = "Synthism/0.3 (local music player; https://lrclib.net)";
-const ENDPOINT: &str = "https://lrclib.net/api/search";
+const USER_AGENT: &str = "Synthism/0.4 (local music player; https://lrclib.net)";
+const ENDPOINT_SEARCH: &str = "https://lrclib.net/api/search";
+const ENDPOINT_GET: &str = "https://lrclib.net/api/get";
 
 /// A single timed line of lyrics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,31 +158,124 @@ pub fn fetch_now(
     }
 }
 
-fn lookup(agent: &ureq::Agent, request: &LyricsRequest) -> Result<Option<Lyrics>, String> {
-    let cleaned_title = clean_title(&request.title);
-    let cleaned_artist = clean_artist(&request.artist);
+#[derive(Clone, PartialEq, Eq)]
+enum Query {
+    /// `/api/search?track_name=...&artist_name=...`
+    Fields {
+        track: String,
+        artist: Option<String>,
+    },
+    /// `/api/search?q=...` free-text fallback across title/artist/album.
+    Free(String),
+}
 
-    let mut attempts: Vec<(String, Option<String>)> = Vec::new();
-    let mut push = |title: String, artist: Option<String>| {
-        if !title.trim().is_empty()
-            && !attempts
-                .iter()
-                .any(|(t, a)| t == &title && a == &artist)
-        {
-            attempts.push((title, artist));
+fn lookup(agent: &ureq::Agent, request: &LyricsRequest) -> Result<Option<Lyrics>, String> {
+    let raw_title = request.title.trim();
+    let raw_artist = request.artist.trim();
+    let raw_album = request.album.trim();
+    let cleaned_title = clean_title(raw_title);
+    let cleaned_artist = clean_artist(raw_artist);
+    let primary = primary_artist(&cleaned_artist);
+    let duration_secs = request.duration.as_secs_f64();
+    let valid_duration = (1.0..=3600.0).contains(&duration_secs);
+
+    // 1. Exact lookup. LRCLIB's /api/get matches title, artist, album and
+    // duration (±2 s) and returns the single best record.
+    if valid_duration && !cleaned_artist.is_empty() {
+        let album = (!raw_album.is_empty()).then_some(raw_album);
+        let exact = fetch_get(
+            agent,
+            &cleaned_title,
+            &cleaned_artist,
+            album,
+            duration_secs.round() as u64,
+        )
+        .ok()
+        .flatten();
+        if let Some(lyrics) = exact {
+            if lyrics.has_content()
+                && score(
+                    &lyrics,
+                    &cleaned_title,
+                    Some(&cleaned_artist),
+                    request.duration,
+                ) > 0
+            {
+                return Ok(Some(lyrics));
+            }
+        }
+    }
+
+    // 2. Search fallbacks: cleaned fields, primary artist, title only, raw
+    // title, a free-text query, and "Artist - Title" tag orders.
+    let mut queries: Vec<Query> = Vec::new();
+    let mut push = |query: Query| {
+        if !queries.contains(&query) {
+            queries.push(query);
         }
     };
-
-    push(cleaned_title.clone(), Some(cleaned_artist.clone()));
-    push(cleaned_title.clone(), None);
-    push(request.title.clone(), Some(cleaned_artist.clone()));
-    if cleaned_artist != request.artist {
-        push(cleaned_title.clone(), Some(request.artist.clone()));
+    push(Query::Fields {
+        track: cleaned_title.clone(),
+        artist: Some(cleaned_artist.clone()),
+    });
+    if primary != cleaned_artist {
+        push(Query::Fields {
+            track: cleaned_title.clone(),
+            artist: Some(primary),
+        });
+    }
+    push(Query::Fields {
+        track: cleaned_title.clone(),
+        artist: None,
+    });
+    if !cleaned_artist.is_empty() {
+        push(Query::Free(format!("{cleaned_title} {cleaned_artist}")));
+    }
+    if raw_title != cleaned_title {
+        push(Query::Fields {
+            track: raw_title.to_string(),
+            artist: Some(cleaned_artist.clone()),
+        });
+    }
+    if let Some((left, right)) = raw_title.split_once(" - ") {
+        let (left, right) = (left.trim(), right.trim());
+        if !left.is_empty() && !right.is_empty() {
+            push(Query::Fields {
+                track: right.to_string(),
+                artist: Some(left.to_string()),
+            });
+            push(Query::Fields {
+                track: left.to_string(),
+                artist: Some(right.to_string()),
+            });
+        }
     }
 
     let mut best: Option<(i64, Lyrics)> = None;
-    for (title, artist) in attempts {
-        let entries = search(agent, &title, artist.as_deref())?;
+    let mut sent = 0usize;
+    for query in queries {
+        if sent > 0 {
+            // LRCLIB asks clients to space out sequential requests.
+            std::thread::sleep(Duration::from_millis(160));
+        }
+        sent += 1;
+
+        let entries = match search(agent, &query) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if best.is_some() {
+                    break;
+                }
+                return Err(err);
+            }
+        };
+        let (want_title, want_artist) = match &query {
+            Query::Fields { track, artist } => (track.as_str(), artist.as_deref()),
+            Query::Free(_) => (
+                cleaned_title.as_str(),
+                (!cleaned_artist.is_empty()).then_some(cleaned_artist.as_str()),
+            ),
+        };
         for entry in entries {
             let Some(lyrics) = entry.into_lyrics() else {
                 continue;
@@ -189,16 +283,16 @@ fn lookup(agent: &ureq::Agent, request: &LyricsRequest) -> Result<Option<Lyrics>
             if !lyrics.has_content() {
                 continue;
             }
-            let score = score(&lyrics, &title, artist.as_deref(), request.duration);
-            if score > 0 && best.as_ref().map(|(top, _)| score > *top).unwrap_or(true) {
-                best = Some((score, lyrics));
+            let value = score(&lyrics, want_title, want_artist, request.duration);
+            if value > 0 && best.as_ref().map(|(top, _)| value > *top).unwrap_or(true) {
+                best = Some((value, lyrics));
             }
         }
         // A strong synced hit is worth stopping for; plain fallbacks keep the
         // loop going in case another query finds a timed version.
         if best
             .as_ref()
-            .map(|(score, lyrics)| lyrics.synced && *score >= 120)
+            .map(|(value, lyrics)| lyrics.synced && *value >= 180)
             .unwrap_or(false)
         {
             break;
@@ -208,20 +302,62 @@ fn lookup(agent: &ureq::Agent, request: &LyricsRequest) -> Result<Option<Lyrics>
     Ok(best.map(|(_, lyrics)| lyrics))
 }
 
-fn search(
+fn fetch_get(
     agent: &ureq::Agent,
     track_name: &str,
-    artist_name: Option<&str>,
-) -> Result<Vec<ApiTrack>, String> {
-    let mut url = format!("{ENDPOINT}?track_name={}", encode(track_name));
-    if let Some(artist) = artist_name.filter(|artist| !artist.trim().is_empty()) {
-        url.push_str("&artist_name=");
-        url.push_str(&encode(artist));
+    artist_name: &str,
+    album_name: Option<&str>,
+    duration_secs: u64,
+) -> Result<Option<Lyrics>, String> {
+    let mut url = format!(
+        "{ENDPOINT_GET}?track_name={}&artist_name={}",
+        encode(track_name),
+        encode(artist_name)
+    );
+    if let Some(album) = album_name.filter(|album| !album.trim().is_empty()) {
+        url.push_str("&album_name=");
+        url.push_str(&encode(album));
+    }
+    if (1..=3600).contains(&duration_secs) {
+        url.push_str(&format!("&duration={duration_secs}"));
     }
 
     let response = match agent.get(&url).call() {
         Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Ok(Vec::new()),
+        Err(ureq::Error::Status(400 | 404, _)) => return Ok(None),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("lyrics service answered with HTTP {code}"));
+        }
+        Err(err) => return Err(format!("could not reach the lyrics service: {err}")),
+    };
+
+    let body = response
+        .into_string()
+        .map_err(|err| format!("could not read the lyrics response: {err}"))?;
+    let track: ApiTrack = serde_json::from_str(&body)
+        .map_err(|err| format!("unexpected lyrics response: {err}"))?;
+    Ok(track.into_lyrics())
+}
+
+fn search(agent: &ureq::Agent, query: &Query) -> Result<Vec<ApiTrack>, String> {
+    let url = match query {
+        Query::Fields { track, artist } => {
+            let mut url = format!("{ENDPOINT_SEARCH}?track_name={}", encode(track));
+            if let Some(artist) = artist
+                .as_ref()
+                .filter(|artist| !artist.trim().is_empty())
+            {
+                url.push_str("&artist_name=");
+                url.push_str(&encode(artist.as_str()));
+            }
+            url
+        }
+        Query::Free(text) => format!("{ENDPOINT_SEARCH}?q={}", encode(text)),
+    };
+
+    let response = match agent.get(&url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(400 | 404, _)) => return Ok(Vec::new()),
         Err(ureq::Error::Status(code, _)) => {
             return Err(format!("lyrics service answered with HTTP {code}"));
         }
@@ -311,17 +447,28 @@ fn score(
     };
 
     if let Some(artist) = want_artist {
-        let found_artist = normalize(&lyrics.artist);
-        let wanted_artist = normalize(artist);
+        let found_artist = normalize(&clean_artist(&lyrics.artist));
+        let wanted_artist = normalize(&clean_artist(artist));
         if !wanted_artist.is_empty() {
             if found_artist == wanted_artist {
                 score += 40;
             } else if found_artist.contains(&wanted_artist)
                 || wanted_artist.contains(&found_artist)
             {
-                score += 15;
+                score += 18;
             } else {
-                score -= 20;
+                let found_primary = normalize(&primary_artist(&clean_artist(&lyrics.artist)));
+                let wanted_primary = normalize(&primary_artist(&clean_artist(artist)));
+                if !found_primary.is_empty()
+                    && !wanted_primary.is_empty()
+                    && (found_primary == wanted_primary
+                        || found_primary.contains(&wanted_primary)
+                        || wanted_primary.contains(&found_primary))
+                {
+                    score += 8;
+                } else {
+                    score -= 20;
+                }
             }
         }
     }
@@ -438,20 +585,22 @@ fn plain_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Strips version qualifiers such as `[~umu. ver~]`, `(Remastered)` and
-/// trailing ` - Live` so the search has the best chance of matching.
+/// Strips metadata noise from a title before it is sent to LRCLIB:
+/// bracketed qualifiers (`[~umu. ver~]`, `(Remastered 2011)`, `[Official Video]`),
+/// trailing ` - Live` / ` - Remaster` style suffixes, and inline features or
+/// producer credits (`Song feat. Someone`, `Song prod. by Someone`).
 pub fn clean_title(title: &str) -> String {
     let mut text = String::with_capacity(title.len());
     let mut depth = 0usize;
     for ch in title.chars() {
         match ch {
-            '(' | '[' | '【' | '（' | '〈' => {
-                if depth == 0 && !text.ends_with(' ') {
+            '(' | '[' | '【' | '（' | '〈' | '{' | '｛' => {
+                if depth == 0 && !text.is_empty() && !text.ends_with(' ') {
                     text.push(' ');
                 }
                 depth += 1;
             }
-            ')' | ']' | '】' | '）' | '〉' => {
+            ')' | ']' | '】' | '）' | '〉' | '}' | '｝' => {
                 depth = depth.saturating_sub(1);
             }
             _ if depth == 0 => text.push(ch),
@@ -459,16 +608,29 @@ pub fn clean_title(title: &str) -> String {
         }
     }
 
-    let mut cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((base, suffix)) = cleaned.rsplit_once(" - ") {
-        let suffix = suffix.to_ascii_lowercase();
-        if ["ver", "version", "remaster", "edit", "mix", "live", "acoustic", "instrumental"]
-            .iter()
-            .any(|word| suffix.contains(word))
-        {
-            cleaned = base.trim().to_string();
+    let mut cleaned = collapse_whitespace(&text);
+    loop {
+        let Some((base, suffix)) = cleaned.rsplit_once(" - ") else {
+            break;
+        };
+        let suffix = suffix.trim();
+        if !is_qualifier_suffix(suffix) {
+            break;
         }
+        let base = base.trim();
+        if base.is_empty() {
+            break;
+        }
+        cleaned = base.to_string();
     }
+
+    cleaned = strip_inline_credits(&cleaned);
+    cleaned = cleaned
+        .trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '-' | '–' | '—' | ',' | ';' | '|')
+        })
+        .to_string();
+
     if cleaned.is_empty() {
         title.trim().to_string()
     } else {
@@ -476,18 +638,140 @@ pub fn clean_title(title: &str) -> String {
     }
 }
 
-/// Cuts featured artists so `MIMI feat. umu.` becomes `MIMI`.
-pub fn clean_artist(artist: &str) -> String {
-    let lower = artist.to_lowercase();
-    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+/// True when the part after " - " is a version/edition qualifier rather than
+/// part of the song title (so "Song - Live at Home" is stripped, while
+/// "Song - Ghost Town" is kept).
+fn is_qualifier_suffix(suffix: &str) -> bool {
+    let lower = suffix.to_ascii_lowercase();
+    let tokens: Vec<String> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    let Some(first) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    const LEADING: &[&str] = &[
+        "live",
+        "remaster",
+        "remastered",
+        "remix",
+        "edit",
+        "version",
+        "ver",
+        "instrumental",
+        "acoustic",
+        "demo",
+        "mono",
+        "stereo",
+        "slowed",
+        "sped",
+        "nightcore",
+        "reverb",
+        "official",
+        "from",
+        "radio",
+        "single",
+        "extended",
+        "short",
+        "bonus",
+        "club",
+        "ost",
+        "soundtrack",
+        "lyrics",
+        "lyric",
+        "visualizer",
+        "feat",
+        "ft",
+        "featuring",
+        "prod",
+        "mix",
+        "tv",
+    ];
+    if LEADING.contains(&first) {
+        return true;
+    }
+    // "2011 Remaster", "2020 Mix", etc.
+    if first.chars().all(|ch| ch.is_ascii_digit()) && tokens.len() > 1 {
+        return tokens[1..].iter().any(|token| {
+            matches!(
+                token.as_str(),
+                "remaster" | "remastered" | "mix" | "version" | "ver" | "edit"
+            )
+        });
+    }
+    false
+}
+
+fn strip_inline_credits(title: &str) -> String {
+    let lower = title.to_ascii_lowercase();
+    let mut cut = title.len();
+    for marker in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " prod. ",
+        " prod by ",
+    ] {
         if let Some(index) = lower.find(marker) {
-            let cut = artist[..index].trim();
-            if !cut.is_empty() {
-                return cut.to_string();
-            }
+            cut = cut.min(index);
         }
     }
-    artist.trim().to_string()
+    let head = title[..cut].trim();
+    if head.is_empty() {
+        title.trim().to_string()
+    } else {
+        head.to_string()
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cuts featured artists and auto-generated "- Topic" suffixes so
+/// `MIMI feat. umu.` becomes `MIMI`.
+pub fn clean_artist(artist: &str) -> String {
+    let mut text = artist.trim().to_string();
+    if text.to_ascii_lowercase().ends_with(" - topic") {
+        text.truncate(text.len() - " - topic".len());
+        text = text.trim().to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut cut: Option<usize> = None;
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+        if let Some(index) = lower.find(marker) {
+            cut = Some(cut.map_or(index, |current: usize| current.min(index)));
+        }
+    }
+    if let Some(index) = cut {
+        let head = text[..index].trim();
+        if !head.is_empty() {
+            return head.to_string();
+        }
+    }
+    text
+}
+
+/// First artist in a collaboration credit (`A & B`, `A, B`, `A / B`). Used only
+/// as a search fallback, so group names keep their full credit on the first try.
+fn primary_artist(artist: &str) -> String {
+    let text = clean_artist(artist);
+    let lower = text.to_ascii_lowercase();
+    let mut cut = text.len();
+    for marker in [" & ", " and ", ", ", " x ", " / ", " ; ", " vs. ", " vs "] {
+        if let Some(index) = lower.find(marker) {
+            cut = cut.min(index);
+        }
+    }
+    let head = text[..cut].trim();
+    if head.is_empty() {
+        text
+    } else {
+        head.to_string()
+    }
 }
 
 fn normalize(text: &str) -> String {
@@ -567,9 +851,28 @@ mod tests {
         assert_eq!(clean_title("Blue Hour (Remastered 2011)"), "Blue Hour");
         assert_eq!(clean_title("Song - Live at Home"), "Song");
         assert_eq!(clean_title("Plain title"), "Plain title");
+        assert_eq!(clean_title("Ghost Town (feat. PARTYNEXTDOOR)"), "Ghost Town");
+        assert_eq!(clean_title("Song feat. Someone"), "Song");
+        assert_eq!(clean_title("Song [Official Video]"), "Song");
+        assert_eq!(clean_title("Song - 2011 Remaster"), "Song");
+        assert_eq!(clean_title("Song - Live - Remastered"), "Song");
+        assert_eq!(clean_title("Song prod. by Someone"), "Song");
+        assert_eq!(clean_title("Song (Prod. by Someone)"), "Song");
+        assert_eq!(clean_title("Artist - Ghost Town"), "Artist - Ghost Town");
+        assert_eq!(clean_title("Artist - Video Games"), "Artist - Video Games");
         assert_eq!(clean_artist("MIMI feat. umu."), "MIMI");
         assert_eq!(clean_artist("Kite ft. Aoi"), "Kite");
+        assert_eq!(clean_artist("Kite - Topic"), "Kite");
         assert_eq!(clean_artist("Kite"), "Kite");
+        assert_eq!(primary_artist("A & B"), "A");
+        assert_eq!(primary_artist("A, B & C"), "A");
+    }
+
+    #[test]
+    fn greeting_follows_local_time_of_day() {
+        assert_eq!(crate::app::greeting_for_hour(8), "Good morning");
+        assert_eq!(crate::app::greeting_for_hour(13), "Good afternoon");
+        assert_eq!(crate::app::greeting_for_hour(19), "Good evening");
     }
 
     #[test]
@@ -599,6 +902,26 @@ mod tests {
                 > score(&plain, "Ai no Sukima", Some("MIMI"), want)
         );
         assert_eq!(score(&synced, "Something Else", Some("Nobody"), want), 0);
+    }
+
+    #[test]
+    #[ignore = "hits the live LRCLIB API"]
+    fn live_lookup_recovers_messy_metadata() {
+        let messy = fetch_now(
+            "Ghost Town (feat. PARTYNEXTDOOR)",
+            "Kanye West",
+            "ye",
+            Duration::from_secs(272),
+        );
+        assert!(matches!(messy, LyricsOutcome::Found(_)), "got {messy:?}");
+
+        let japanese = fetch_now(
+            "Ai no Sukima [~umu. ver~]",
+            "MIMI feat. umu.",
+            "",
+            Duration::from_secs(219),
+        );
+        assert!(matches!(japanese, LyricsOutcome::Found(_)), "got {japanese:?}");
     }
 
     #[test]

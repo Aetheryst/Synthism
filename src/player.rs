@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -9,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use rodio::cpal::{FromSample, Sample as CpalSample};
 use rodio::source::SeekError;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use crate::db::Track;
 
 /// Centre frequencies of the five equalizer bands, in Hz.
@@ -90,6 +89,9 @@ impl RepeatMode {
 pub enum Cmd {
     Load { items: Vec<QueueItem>, start: usize },
     Toggle,
+    Play,
+    Pause,
+    ToggleShuffle,
     CycleRepeat,
     SetRepeat(RepeatMode),
     Next,
@@ -115,6 +117,7 @@ pub struct Status {
     pub elapsed: Duration,
     pub finished: bool,
     pub repeat: RepeatMode,
+    pub shuffle: bool,
     /// The most recent file that could not be played, if any.
     pub error: Option<String>,
 }
@@ -211,6 +214,7 @@ struct Engine {
     started: Instant,
     finished: bool,
     repeat: RepeatMode,
+    shuffle: bool,
     last_error: Option<String>,
     rx: Receiver<Cmd>,
 }
@@ -231,6 +235,7 @@ impl Engine {
             started: Instant::now(),
             finished: true,
             repeat: RepeatMode::Off,
+            shuffle: false,
             last_error: None,
             rx,
         })
@@ -269,12 +274,29 @@ impl Engine {
                     self.play_current();
                 }
             }
+            Cmd::Play => {
+                if let Some(sink) = &self.sink {
+                    sink.play();
+                } else if !self.queue.is_empty() {
+                    if self.finished {
+                        self.index = 0;
+                    }
+                    self.play_current();
+                }
+            }
+            Cmd::Pause => {
+                if let Some(sink) = &self.sink {
+                    sink.pause();
+                }
+            }
+            Cmd::ToggleShuffle => self.shuffle = !self.shuffle,
             Cmd::CycleRepeat => self.repeat = self.repeat.cycle(),
             Cmd::SetRepeat(mode) => self.repeat = mode,
             Cmd::Next => self.advance(false),
             Cmd::Prev => self.previous(),
             Cmd::Stop => {
                 self.sink = None;
+                self.pending_seek = None;
                 self.queue.clear();
                 self.index = 0;
                 self.finished = true;
@@ -287,8 +309,15 @@ impl Engine {
             }
             Cmd::Seek(position) => {
                 if let Some(sink) = &self.sink {
-                    // Seeking before the first buffer is ready can fail; ignore it.
-                    let _ = sink.try_seek(position);
+                    if sink.try_seek(position).is_err() {
+                        self.pending_seek = Some(PendingSeek {
+                            position,
+                            at: Instant::now(),
+                            tries: 0,
+                        });
+                    } else {
+                        self.pending_seek = None;
+                    }
                 }
             }
             Cmd::SetOutput(device) => self.set_output(device),
@@ -395,7 +424,19 @@ impl Engine {
             return;
         }
 
-        match next_index(self.index, self.queue.len(), self.repeat) {
+        let next = if self.shuffle && self.queue.len() > 1 {
+            use rand::Rng as _;
+            let mut rng = rand::thread_rng();
+            let mut pick = rng.gen_range(0..self.queue.len());
+            if pick == self.index {
+                pick = (pick + 1 + rng.gen_range(0..self.queue.len() - 1)) % self.queue.len();
+            }
+            Some(pick)
+        } else {
+            next_index(self.index, self.queue.len(), self.repeat)
+        };
+
+        match next {
             Some(index) => {
                 self.index = index;
                 self.play_current();
@@ -431,6 +472,7 @@ impl Engine {
 
     fn play_current(&mut self) {
         self.sink = None;
+        self.pending_seek = None;
         if self.queue.is_empty() {
             self.finished = true;
             return;
@@ -476,6 +518,7 @@ impl Engine {
             elapsed: self.elapsed(),
             finished: self.finished,
             repeat: self.repeat,
+            shuffle: self.shuffle,
             error: self.last_error.clone(),
         }
     }
@@ -534,12 +577,247 @@ fn open_sink(
     volume: f32,
     eq: &Arc<EqState>,
 ) -> Result<Sink> {
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let decoder = Decoder::new(BufReader::new(file)).context("cannot decode this file")?;
+    let decoder = FileDecoder::open(path)?;
     let sink = Sink::try_new(handle).context("cannot create an audio sink")?;
     sink.set_volume(volume);
     sink.append(EqSource::new(decoder, eq.clone()));
     Ok(sink)
+}
+
+const MAX_DECODE_RETRIES: usize = 3;
+
+/// Symphonia decoder over a real file. Unlike rodio's `Decoder` wrapper
+/// (whose source reports no byte length), this exposes the file size so FLAC
+/// and other formats can seek reliably.
+struct FileDecoder {
+    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    current_frame_offset: usize,
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    total_duration: Option<symphonia::core::units::Time>,
+    buffer: symphonia::core::audio::SampleBuffer<i16>,
+    spec: symphonia::core::audio::SignalSpec,
+}
+
+impl FileDecoder {
+    fn open(path: &PathBuf) -> Result<Self> {
+        use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+        use symphonia::core::formats::FormatOptions;
+        use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+        use symphonia::core::meta::MetadataOptions;
+        use symphonia::core::probe::Hint;
+
+        let total_duration: Option<symphonia::core::units::Time>;
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+            hint.with_extension(ext);
+        }
+        let format_opts = FormatOptions {
+            enable_gapless: true,
+            ..Default::default()
+        };
+        let mut probed = symphonia::default::get_probe()
+            .format(&hint, mss, &format_opts, &MetadataOptions::default())
+            .map_err(|err| anyhow!("cannot decode this file: {err}"))?;
+
+        let track_id = {
+            let default_track = probed
+                .format
+                .default_track()
+                .ok_or_else(|| anyhow!("cannot decode this file: no audio track"))?;
+            total_duration = default_track
+                .codec_params
+                .time_base
+                .zip(default_track.codec_params.n_frames)
+                .map(|(base, frames)| base.calc_time(frames));
+            let supported = probed
+                .format
+                .tracks()
+                .iter()
+                .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+                .ok_or_else(|| anyhow!("cannot decode this file: no supported audio track"))?;
+            supported.id
+        };
+        let track = probed
+            .format
+            .tracks()
+            .iter()
+            .find(|track| track.id == track_id)
+            .unwrap();
+        let mut decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(|err| anyhow!("cannot decode this file: {err}"))?;
+
+        let mut decode_errors = 0usize;
+        let decoded = loop {
+            let packet = match probed.format.next_packet() {
+                Ok(packet) => packet,
+                Err(symphonia::core::errors::Error::IoError(_)) => break decoder.last_decoded(),
+                Err(err) => return Err(anyhow!("cannot decode this file: {err}")),
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            match decoder.decode(&packet) {
+                Ok(decoded) => break decoded,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                    decode_errors += 1;
+                    if decode_errors > MAX_DECODE_RETRIES {
+                        return Err(anyhow!("cannot decode this file: too many decode errors"));
+                    }
+                    continue;
+                }
+                Err(err) => return Err(anyhow!("cannot decode this file: {err}")),
+            }
+        };
+
+        let spec = decoded.spec().to_owned();
+        let buffer = Self::buffer_for(decoded, &spec);
+        let probe_reader = probed.format;
+        Ok(Self {
+            decoder,
+            current_frame_offset: 0,
+            format: probe_reader,
+            total_duration,
+            buffer,
+            spec,
+        })
+    }
+
+    fn buffer_for(
+        decoded: symphonia::core::audio::AudioBufferRef<'_>,
+        spec: &symphonia::core::audio::SignalSpec,
+    ) -> symphonia::core::audio::SampleBuffer<i16> {
+        use symphonia::core::audio::SampleBuffer;
+        use symphonia::core::units::Duration as SymphoniaDuration;
+
+        let duration = SymphoniaDuration::from(decoded.capacity() as u64);
+        let mut buffer = SampleBuffer::<i16>::new(duration, *spec);
+        buffer.copy_interleaved_ref(decoded);
+        buffer
+    }
+
+    fn refine_position(
+        &mut self,
+        seek_res: symphonia::core::formats::SeekedTo,
+    ) -> std::result::Result<(), SymphoniaUnderlyingError> {
+        let mut samples_to_pass = seek_res.required_ts - seek_res.actual_ts;
+        let packet = loop {
+            let candidate = self.format.next_packet()?;
+            if candidate.dur() > samples_to_pass {
+                break candidate;
+            }
+            samples_to_pass -= candidate.dur();
+        };
+
+        let mut decoded = self.decoder.decode(&packet);
+        for _ in 0..MAX_DECODE_RETRIES {
+            if decoded.is_err() {
+                let packet = self.format.next_packet()?;
+                decoded = self.decoder.decode(&packet);
+            }
+        }
+        let decoded = decoded?;
+        decoded.spec().clone_into(&mut self.spec);
+        self.buffer = Self::buffer_for(decoded, &self.spec);
+        self.current_frame_offset = samples_to_pass as usize * self.channels() as usize;
+        Ok(())
+    }
+}
+
+type SymphoniaUnderlyingError = symphonia::core::errors::Error;
+
+fn time_to_duration(time: symphonia::core::units::Time) -> Duration {
+    let nanos = (time.frac.clamp(0.0, 1.0) * 1_000_000_000.0) as u32;
+    Duration::new(time.seconds, nanos)
+}
+
+fn skip_back_a_tiny_bit(mut time: symphonia::core::units::Time) -> symphonia::core::units::Time {
+    time.frac -= 0.0001;
+    if time.frac < 0.0 {
+        time.seconds = time.seconds.saturating_sub(1);
+        time.frac += 1.0;
+    }
+    time
+}
+
+impl Iterator for FileDecoder {
+    type Item = i16;
+
+    #[inline]
+    fn next(&mut self) -> Option<i16> {
+        if self.current_frame_offset >= self.buffer.samples().len() {
+            let packet = self.format.next_packet().ok()?;
+            let mut decoded = self.decoder.decode(&packet);
+            for _ in 0..MAX_DECODE_RETRIES {
+                if decoded.is_err() {
+                    let packet = self.format.next_packet().ok()?;
+                    decoded = self.decoder.decode(&packet);
+                }
+            }
+            let decoded = decoded.ok()?;
+            decoded.spec().clone_into(&mut self.spec);
+            self.buffer = Self::buffer_for(decoded, &self.spec);
+            self.current_frame_offset = 0;
+        }
+
+        let sample = *self.buffer.samples().get(self.current_frame_offset)?;
+        self.current_frame_offset += 1;
+        Some(sample)
+    }
+}
+
+impl Source for FileDecoder {
+    #[inline]
+    fn current_frame_len(&self) -> Option<usize> {
+        Some(self.buffer.samples().len())
+    }
+
+    #[inline]
+    fn channels(&self) -> u16 {
+        self.spec.channels.count() as u16
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.spec.rate
+    }
+
+    #[inline]
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration.map(time_to_duration)
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> std::result::Result<(), SeekError> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+
+        let seek_beyond_end = self
+            .total_duration()
+            .is_some_and(|dur| dur.saturating_sub(pos).as_millis() < 1);
+        let time = if seek_beyond_end {
+            skip_back_a_tiny_bit(self.total_duration.expect("total_duration() was Some"))
+        } else {
+            pos.as_secs_f64().into()
+        };
+
+        // Make sure the next sample is for the first channel.
+        let to_skip = self.current_frame_offset % self.channels() as usize;
+        let seek_res = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: None,
+                },
+            )
+            .map_err(|err| SeekError::Other(Box::new(err)))?;
+        self.refine_position(seek_res)
+            .map_err(|err| SeekError::Other(Box::new(err)))?;
+        self.current_frame_offset += to_skip;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +1140,62 @@ mod tests {
             },
         );
         assert_eq!(input, output);
+    }
+
+    #[test]
+    fn file_decoder_seeks_flac_in_both_directions() {
+        // Regression: rodio's file wrapper reports no byte length, which made
+        // Symphonia refuse to seek FLAC files. Generate a real FLAC with the
+        // managed ffmpeg when available (skip on machines without it).
+        let Some(ffmpeg) = crate::downloader::find_ffmpeg() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seek-tone.flac");
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-ac",
+                "2",
+                "-c:a",
+                "flac",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        if !status.success() {
+            return;
+        }
+
+        let mut decoder = FileDecoder::open(&path).expect("open flac");
+        let rate = decoder.sample_rate() as usize;
+        let channels = decoder.channels() as usize;
+        let total = decoder.total_duration().expect("duration");
+        assert!(
+            total > Duration::from_millis(2900) && total < Duration::from_millis(3100),
+            "unexpected duration {total:?}"
+        );
+
+        // Reading a little first guarantees the seek happens mid-stream.
+        let _: Vec<i16> = decoder.by_ref().take(4_096).collect();
+        for (target_ms, remaining_s) in [(1500u64, 1.5f64), (500, 2.5)] {
+            decoder
+                .try_seek(Duration::from_millis(target_ms))
+                .unwrap_or_else(|err| panic!("seek to {target_ms}ms failed: {err}"));
+            let remaining = decoder.by_ref().take(rate * channels * 4).count();
+            let expected = remaining_s * rate as f64 * channels as f64;
+            let delta = (remaining as f64 - expected).abs();
+            assert!(
+                delta < rate as f64 * channels as f64 * 0.2,
+                "after seeking to {target_ms}ms, remaining samples {remaining}, expected ~{expected}"
+            );
+        }
     }
 
     #[test]

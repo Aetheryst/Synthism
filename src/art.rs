@@ -47,7 +47,16 @@ fn load_cover(path: &Path) -> Option<ColorImage> {
     let picture = tag.pictures().first()?;
 
     let decoded = image::load_from_memory(picture.data()).ok()?;
-    let thumbnail = decoded.thumbnail(420, 420);
+    let (w, h) = (decoded.width(), decoded.height());
+    let square = if w != h {
+        let side = w.min(h);
+        let x = (w - side) / 2;
+        let y = (h - side) / 2;
+        decoded.crop_imm(x, y, side, side)
+    } else {
+        decoded
+    };
+    let thumbnail = square.thumbnail(420, 420);
     let rgba = thumbnail.to_rgba8();
     let (width, height) = rgba.dimensions();
 

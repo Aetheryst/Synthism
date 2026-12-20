@@ -75,6 +75,15 @@ pub struct ArtistSummary {
     pub tracks: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaylistSummary {
+    pub id: i64,
+    pub name: String,
+    pub tracks: i64,
+    pub duration_ms: i64,
+    pub cover_path: Option<PathBuf>,
+}
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
@@ -108,6 +117,19 @@ CREATE INDEX IF NOT EXISTS idx_tracks_root    ON tracks(root);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    playlist_id INTEGER NOT NULL,
+    track_id    INTEGER NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (playlist_id, track_id)
 );
 ";
 
@@ -234,10 +256,29 @@ impl Library {
 
     /// Deletes tracks under `root` that were not seen by this scan.
     pub fn prune_root(&self, root: &str, generation: i64) -> Result<usize> {
+        self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE track_id IN
+                (SELECT id FROM tracks WHERE root = ?1 AND seen_generation <> ?2)",
+            params![root, generation],
+        )?;
         let removed = self.conn.execute(
             "DELETE FROM tracks WHERE root = ?1 AND seen_generation <> ?2",
             params![root, generation],
         )?;
+        Ok(removed)
+    }
+
+    /// Deletes every indexed track that came from `root` (used when a music
+    /// folder is removed from the sources; the files on disk are untouched).
+    pub fn remove_root(&self, root: &str) -> Result<usize> {
+        self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE track_id IN
+                (SELECT id FROM tracks WHERE root = ?1)",
+            [root],
+        )?;
+        let removed = self
+            .conn
+            .execute("DELETE FROM tracks WHERE root = ?1", [root])?;
         Ok(removed)
     }
 
@@ -400,6 +441,114 @@ impl Library {
             artists.push(row?);
         }
         Ok(artists)
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<i64> {
+        let trimmed = name.trim();
+        let final_name = if trimmed.is_empty() {
+            "New Playlist"
+        } else {
+            trimmed
+        };
+        self.conn.execute(
+            "INSERT INTO playlists (name, created_at) VALUES (?1, ?2)",
+            params![final_name, unix_seconds()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_playlist(&self, playlist_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            [playlist_id],
+        )?;
+        self.conn
+            .execute("DELETE FROM playlists WHERE id = ?1", [playlist_id])?;
+        Ok(())
+    }
+
+    pub fn playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, COUNT(t.id), COALESCE(SUM(t.duration_ms), 0), MIN(t.path)
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             LEFT JOIN tracks t ON t.id = pt.track_id
+             GROUP BY p.id
+             ORDER BY p.created_at DESC, p.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PlaylistSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                tracks: row.get(2)?,
+                duration_ms: row.get(3)?,
+                cover_path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+            })
+        })?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>> {
+        self.query(
+            "SELECT t.* FROM tracks t
+             INNER JOIN playlist_tracks pt ON pt.track_id = t.id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC, t.id ASC",
+            vec![Value::Integer(playlist_id)],
+        )
+    }
+
+    pub fn add_track_to_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
+        let next_pos: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+                [playlist_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, next_pos],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a playlist's contents with `track_ids`, preserving order and
+    /// dropping duplicate ids. Used by ordered imports (for example Spotify).
+    pub fn set_playlist_tracks(&self, playlist_id: i64, track_ids: &[i64]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            [playlist_id],
+        )?;
+        let mut seen = std::collections::HashSet::new();
+        let mut position = 0i64;
+        for track_id in track_ids {
+            if !seen.insert(*track_id) {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+                 VALUES (?1, ?2, ?3)",
+                params![playlist_id, track_id, position],
+            )?;
+            position += 1;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: i64, track_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        Ok(())
     }
 
     fn query(&self, sql: &str, args: Vec<Value>) -> Result<Vec<Track>> {

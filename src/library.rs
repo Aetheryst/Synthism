@@ -197,7 +197,8 @@ fn is_audio(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn normalize_root(root: &Path) -> PathBuf {
+/// Normalizes a music-folder path the same way for scanning and removal.
+pub fn normalize_root(root: &Path) -> PathBuf {
     std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
@@ -266,5 +267,33 @@ mod tests {
         let third = scan(&lib, &[dir.path().to_path_buf()], true).unwrap();
         assert_eq!(third.removed, 1);
         assert!(lib.list(None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scans_several_roots_and_removes_one_source() {
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        write_wav(&one.path().join("first.wav"), 0.4);
+        write_wav(&two.path().join("second.wav"), 0.4);
+
+        let lib = Library::open_in_memory().unwrap();
+        let roots = vec![one.path().to_path_buf(), two.path().to_path_buf()];
+        let report = scan(&lib, &roots, true).unwrap();
+        assert_eq!(report.seen, 2);
+        assert_eq!(report.added, 2);
+        assert_eq!(report.roots.len(), 2);
+        assert_eq!(lib.list(None, None, 10).unwrap().len(), 2);
+
+        // Unchanged rescan across both roots keeps everything.
+        let again = scan(&lib, &roots, true).unwrap();
+        assert_eq!(again.unchanged, 2);
+        assert_eq!(again.removed, 0);
+
+        // Removing a source drops only that root's indexed tracks.
+        let removed = lib.remove_root(&path_key(&normalize_root(one.path()))).unwrap();
+        assert_eq!(removed, 1);
+        let remaining = lib.list(None, None, 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "second");
     }
 }

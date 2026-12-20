@@ -31,3 +31,10 @@ pub fn avatar_path() -> PathBuf {
         .map(|dirs| dirs.config_dir().join("profile").join("avatar.png"))
         .unwrap_or_else(|| PathBuf::from("synthism-avatar.png"))
 }
+
+/// Copied theme background image.
+pub fn bg_image_path() -> PathBuf {
+    directories::ProjectDirs::from("dev", "Synthism", "Synthism")
+        .map(|dirs| dirs.config_dir().join("profile").join("bg.png"))
+        .unwrap_or_else(|| PathBuf::from("synthism-bg.png"))
+}

@@ -24,7 +24,13 @@ pub struct Settings {
     /// Absolute path of the chosen profile picture (a PNG copied into the
     /// config folder, so the original can move freely).
     pub avatar: Option<PathBuf>,
-    /// Last folder scanned, shown in Settings and used by "Rescan now".
+    /// Every music folder indexed into the library. A user can keep several
+    /// collections (for example local rips, downloads and a NAS folder) in
+    /// separate places and still browse them as one library.
+    pub library_folders: Vec<PathBuf>,
+    /// Single-folder setting from 0.3 and earlier. Migrated into
+    /// `library_folders` by [`Settings::load`] and never written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_folder: Option<PathBuf>,
     /// `None` means the system default output device.
     pub output_device: Option<String>,
@@ -36,6 +42,8 @@ pub struct Settings {
     pub word_glow: bool,
     /// Allow LRCLIB lookups for lyrics.
     pub lyrics_online: bool,
+    /// Sync now-playing track info and album cover to Discord Rich Presence.
+    pub discord_rpc: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +51,7 @@ impl Default for Settings {
         Self {
             display_name: String::new(),
             avatar: None,
+            library_folders: Vec::new(),
             library_folder: None,
             output_device: None,
             eq_enabled: false,
@@ -50,6 +59,7 @@ impl Default for Settings {
             romaji: true,
             word_glow: true,
             lyrics_online: true,
+            discord_rpc: true,
         }
     }
 }
@@ -59,7 +69,65 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        settings.migrate();
+        settings
+    }
+
+    /// Folds the pre-0.4 single `library_folder` into `library_folders`.
+    fn migrate(&mut self) {
+        if self.library_folders.is_empty() {
+            if let Some(folder) = self.library_folder.take() {
+                if !folder.as_os_str().is_empty() {
+                    self.library_folders.push(folder);
+                }
+            }
+        }
+        self.library_folder = None;
+    }
+
+    /// All configured music folders, with duplicates and empties removed.
+    pub fn library_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for folder in &self.library_folders {
+            if folder.as_os_str().is_empty() {
+                continue;
+            }
+            if roots.iter().any(|root| same_folder(root, folder)) {
+                continue;
+            }
+            roots.push(folder.clone());
+        }
+        roots
+    }
+
+    /// Adds a music folder. Returns `false` when it was already configured.
+    pub fn add_library_folder(&mut self, folder: PathBuf) -> bool {
+        if folder.as_os_str().is_empty()
+            || self
+                .library_folders
+                .iter()
+                .any(|existing| same_folder(existing, &folder))
+        {
+            return false;
+        }
+        self.library_folders.push(folder);
+        true
+    }
+
+    /// Removes a music folder. Returns `false` when it was not configured.
+    pub fn remove_library_folder(&mut self, folder: &Path) -> bool {
+        let before = self.library_folders.len();
+        self.library_folders
+            .retain(|existing| !same_folder(existing, folder));
+        self.library_folders.len() != before
+    }
+
+    /// `true` when at least one music folder is configured.
+    pub fn has_library_folders(&self) -> bool {
+        self.library_folders
+            .iter()
+            .any(|folder| !folder.as_os_str().is_empty())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -101,6 +169,24 @@ impl Settings {
     }
 }
 
+/// Case-insensitive, trailing-separator-insensitive folder comparison so
+/// `C:\Music`, `c:\music\` and `C:\Music\.` count as the same source.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    fn key(path: &Path) -> String {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut text = absolute.to_string_lossy().replace('/', "\\");
+        while text.len() > 3 && text.ends_with('\\') {
+            text.pop();
+        }
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    }
+    key(a) == key(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +225,68 @@ mod tests {
         assert_eq!(settings.eq_preset(), Some("Rock"));
         settings.eq_gains[2] += 0.5;
         assert_eq!(settings.eq_preset(), None);
+    }
+
+    #[test]
+    fn migrates_legacy_single_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"display_name":"Ren","library_folder":"C:\\Music\\Library"}"#,
+        )
+        .unwrap();
+
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.library_folders, vec![PathBuf::from(r"C:\Music\Library")]);
+        assert_eq!(loaded.library_folder, None);
+        assert_eq!(loaded.display_name, "Ren");
+
+        // Saving does not write the legacy key back.
+        loaded.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"library_folder\":"));
+        assert!(text.contains("library_folders"));
+        assert_eq!(Settings::load(&path).library_folders, loaded.library_folders);
+    }
+
+    #[test]
+    fn adds_and_removes_multiple_folders_without_duplicates() {
+        let mut settings = Settings::default();
+        assert!(settings.add_library_folder(PathBuf::from(r"C:\Music\Albums")));
+        assert!(settings.add_library_folder(PathBuf::from(r"D:\Downloads\Music")));
+
+        // Same folder with different casing/trailing separator is rejected.
+        assert!(!settings.add_library_folder(PathBuf::from(r"c:\music\albums\")));
+        assert_eq!(settings.library_folders.len(), 2);
+        assert_eq!(
+            settings.library_roots(),
+            vec![
+                PathBuf::from(r"C:\Music\Albums"),
+                PathBuf::from(r"D:\Downloads\Music")
+            ]
+        );
+
+        assert!(settings.remove_library_folder(Path::new(r"d:/downloads/music")));
+        assert!(!settings.remove_library_folder(Path::new(r"D:\Downloads\Music")));
+        assert_eq!(settings.library_folders.len(), 1);
+        assert!(settings.has_library_folders());
+    }
+
+    #[test]
+    fn multiple_folders_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.add_library_folder(PathBuf::from(r"C:\Music\One"));
+        settings.add_library_folder(PathBuf::from(r"E:\Music\Two"));
+        settings.save(&path).unwrap();
+
+        let loaded = Settings::load(&path);
+        assert_eq!(
+            loaded.library_folders,
+            vec![PathBuf::from(r"C:\Music\One"), PathBuf::from(r"E:\Music\Two")]
+        );
+        assert_eq!(loaded.library_folder, None);
     }
 }
