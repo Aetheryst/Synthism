@@ -7,8 +7,9 @@ into a small SQLite database, then plays it through your default audio device. I
 as a native desktop window with a Spotify-style dark interface, and as a scriptable
 console client. No account, no DRM, no telemetry. Synthism only goes online when a
 feature calls for it: key-free lyrics lookup on [LRCLIB](https://lrclib.net), track
-search and cover lookup on the public iTunes Search API, reading a public Spotify
-playlist page for import, and downloading tracks with yt-dlp/FFmpeg when you ask it to.
+search and cover lookup on the public iTunes Search API, reading public Spotify and
+YouTube Music playlists for import, checking GitHub Releases for app updates, and
+downloading tracks with yt-dlp/FFmpeg when you ask it to.
 
 ## Why not a Spotify client?
 
@@ -25,7 +26,7 @@ road: it is a fast, themeable player for a library you already have.
 
 Both share the same library, audio engine and metadata code.
 
-## Features (v0.4)
+## Features (v0.4.2)
 
 - Native `eframe`/`egui` window laid out like Spotify: black navigation sidebar with
   Home/Search and a "Your Library" card, 64 px top bar with back/forward history and a
@@ -40,7 +41,8 @@ Both share the same library, audio engine and metadata code.
 - Bottom player bar: cover, title/artist, centered transport, three-state repeat button
   (off → repeat all → repeat one, green when active, tooltip shows the mode), seek bar,
   volume with mute, lyrics/queue/theme/fullscreen buttons, and a "Shuffle all" button on
-  the Tracks page
+  the Tracks page. The queue and lyrics buttons toggle: clicking the active one again
+  returns to the previous view
 - **Your profile** (click the avatar in the top-right corner): display name and photo,
   audio output device, a 5-band equalizer with presets, lyric toggles, Discord Rich
   Presence, and the list of music sources
@@ -76,13 +78,24 @@ Both share the same library, audio engine and metadata code.
   because their catalogs/streams require paid accounts and DRM, with no free public API.
   Missing engines are installed on demand into Synthism's data folder, and finished
   downloads are tracked in a queue
-- Spotify playlist import: paste a public Spotify playlist link and Synthism reads its
-  public embed page (up to 100 tracks), matches every entry against your library in the
-  background and shows what matched and what is missing. You decide whether the missing
-  tracks should be downloaded; the local playlist is created in Spotify order and is
-  re-ordered automatically as downloaded tracks arrive
+- Playlist import (Spotify and YouTube Music): paste a public playlist link and Synthism
+  reads it, matches every entry against your library in the background and shows what
+  matched and what is missing. Spotify links use the public embed page (up to 100 tracks);
+  YouTube Music / YouTube links are read with yt-dlp (public playlists, including album
+  and mix links, with no track cap). You decide whether the missing tracks should be
+  downloaded; the local playlist is created in playlist order and is re-ordered
+  automatically as downloaded tracks arrive
+- In-app updates: Synthism checks GitHub Releases (`Aetheryst/Synthism`) a few seconds
+  after launch (toggleable in **Your profile → Updates**, where **Check now** also lives)
+  and prompts when a newer version exists. **Download & install** fetches the release's
+  `Synthism-<version>-x64-Setup.exe` into Synthism's data folder with progress, then hands
+  off to the setup in `--auto-update` mode: the app closes, the installer upgrades the
+  existing install in place and relaunches Synthism. Release notes are shown in the prompt,
+  with a **Later** button and a link to the release page
 - Optional Discord Rich Presence: shows the current track (and cover art when available)
-  in your Discord profile while Synthism is open; toggle it in your profile
+  in your Discord status while Synthism is open; toggle it in your profile. Synthism keeps
+  the connection alive in the background, retries if Discord starts after playback has
+  begun, and reconnects if Discord restarts mid-track
 - Windows media integration (SMTC): the current track appears on the Windows media
   card / quick-settings flyout (or media keys overlay) labelled **Synthism** with its
   title, artist and cover art, and its previous / play-pause / next / seek controls drive
@@ -126,6 +139,14 @@ same install folder and Apps entry, preserves the previous shortcut choices, and
 your library, playlists, settings, lyrics cache and downloads untouched. If no previous
 install is found, it performs a normal first-time install.
 
+The installer also accepts `--auto-update` (or `--silent`), which the in-app updater passes
+when it launches a downloaded setup: the install runs immediately with your existing folder
+and shortcuts, relaunches Synthism, and closes the setup window by itself. Errors stay on
+screen with a manual retry button. Released setup files are attached to GitHub Releases on
+`Aetheryst/Synthism` as `Synthism-<version>-x64-Setup.exe`; the updater looks for the
+highest version tag newer than the running build (GitHub's "pre-release" checkbox is
+ignored, but semver tags such as `-beta.1` are not offered to stable builds).
+
 ## Using the GUI
 
 1. Launch `synthism.exe`.
@@ -145,24 +166,29 @@ install is found, it performs a normal first-time install.
    repeat-one shows a small "1" on the icon.
 6. Click the mic icon in the player bar (or press `L`) to open the **Lyrics** view for
    the current track. Synced lyrics highlight and scroll with playback, and clicking a
-   line seeks there. The queue icon opens the full queue. From the Canvas card,
-   **Expand** opens the full lyrics view (no transition) and the close (X) button on the
-   floating lyrics pill returns straight to the previous view; opening lyrics from the
-   mic button or `L` behaves the same way.
+   line seeks there. Click the mic button again (or press `L`) to go back. The queue icon
+   opens the full queue and clicking it a second time closes it, back to the view you
+   came from. From the Canvas card, **Expand** opens the full lyrics view (no transition)
+   and the close (X) button on the floating lyrics pill returns straight to the previous
+   view; opening lyrics from the mic button or `L` behaves the same way.
 7. Open **Download** in the sidebar to search for a song by title/artist or paste a
    Spotify or direct audio link. Pick a free **Source** (Auto, iTunes, Deezer, YouTube,
    SoundCloud), choose FLAC/MP3/M4A/Opus, and download it (yt-dlp and FFmpeg are installed
-   on demand). **Import Spotify playlist** in that view (or the
+   on demand). **Import playlist** in that view (or the
    download icon next to **Playlists** in the sidebar) opens the playlist importer: paste
-   a public `https://open.spotify.com/playlist/...` link, press **Check playlist**, review
+   a public `https://open.spotify.com/playlist/...` or
+   `https://music.youtube.com/playlist?list=...` link, press **Check playlist**, review
    the matched/missing counts, then untick **Download the missing track(s)** if you only
    want the tracks you already own, or keep it ticked to fetch the gaps before creating
-   the playlist.
+   the playlist. YouTube Music playlists need yt-dlp (the importer offers to install it).
 8. Click **Theme** in the top bar to change the palette, text size or contrast. Your
    choice is written to `theme.json` and restored next launch. Click your avatar in the
    top-right corner for **Your profile**: display name and photo, output device,
    equalizer, lyrics options (romaji, word-by-word glow, online lookup), Discord Rich
-   Presence and your music sources.
+   Presence, your music sources and **Updates** (automatic launch checks, **Check now**,
+   install/download status). When a newer release is published, a prompt shows its notes
+   and offers **Download & install** or **Later**; the sidebar footer also shows
+   **Update available** until you install it.
 
 The home page greeting follows your computer's local clock (Good morning / afternoon /
 evening). Playback and online lyrics stay unchanged: lyrics come from the free LRCLIB API
@@ -174,10 +200,22 @@ cache directory (`%LOCALAPPDATA%\Synthism\Synthism\cache\lyrics` on Windows). No
 account data or listening history is uploaded — only the track title, artist and
 duration.
 
+The update check is one anonymous request to
+`https://api.github.com/repos/Aetheryst/Synthism/releases` (no account, token or telemetry);
+GitHub's unauthenticated API allows 60 checks per hour per address, which a launch check
+and the occasional **Check now** never approach. If GitHub cannot be reached or has no
+releases yet, Synthism keeps working and shows the result under **Your profile → Updates**.
+The setup is downloaded only after you press **Download & install** and is saved under
+`%APPDATA%\Synthism\Synthism\data\updates`.
+
 The Spotify importer only reads a public playlist page (no Spotify login, audio or DRM is
 involved); the tracks it downloads come from yt-dlp using each entry's title and artist,
-and the embed page exposes at most the first 100 entries. Imported playlists live in your
-local library database.
+and the embed page exposes at most the first 100 entries. The YouTube Music importer runs
+`yt-dlp --flat-playlist` on the public playlist, so it needs no API key or sign-in, turns
+video titles such as `Artist - Song (Official Video)` into clean title/artist pairs, and
+downloads missing tracks from the exact video URL; private playlists and a personal
+"Liked music" list cannot be read anonymously. Imported playlists live in your local
+library database.
 
 If the audio device cannot be opened, the player bar shows `no audio device` and the
 tooltip explains why; browsing and scanning still work.
@@ -268,7 +306,9 @@ Override the database with `--db <path>` (both binaries) or `SYNTHISM_DB`.
 | `src/player.rs` | Audio thread (rodio), queue, seek/volume, EQ, status |
 | `src/settings.rs` | Profile, multi-folder sources, EQ/output and lyric/Discord preferences (`settings.json`) |
 | `src/downloader.rs` | yt-dlp/FFmpeg detection and install, lookups, downloads, genre suggestions |
-| `src/spotify.rs` | Public Spotify playlist fetch, embed parsing, library matching, import worker |
+| `src/playlist_import.rs` | Playlist import worker, Spotify embed fetch/parsing, library matching |
+| `src/youtube_music.rs` | YouTube Music playlist links, yt-dlp flat playlist dump, title/artist cleanup |
+| `src/updater.rs` | GitHub Releases update check, installer download, launching the setup in auto-update mode |
 | `src/discord.rs` | Optional Discord Rich Presence worker |
 | `src/smtc.rs` | Windows System Media Transport Controls session (media card, hardware media keys) |
 | `src/app_identity.rs` | Windows AppUserModelID + Start Menu shortcut so the media flyout names the app |
@@ -299,13 +339,18 @@ The scanner test generates a tiny WAV in a temp folder, so it runs without any m
 the machine. The repeat-one integration test generates its own short tone and skips
 silently if no audio output device is available. Lyrics tests cover LRC parsing, matching
 and cache keys without any network access. Settings, database and library tests cover
-multi-folder sources, ordered playlist updates and legacy-setting migration; Spotify
-importer tests parse captured embed pages and exercise track matching offline. Downloader
-tests cover Deezer/YouTube/SoundCloud response parsing without network access. The live
-Spotify fetch, LRCLIB metadata and free-source search tests are opt-in:
+multi-folder sources, ordered playlist updates and legacy-setting migration. Playlist
+importer tests parse captured Spotify embed pages, YouTube Music link shapes and yt-dlp
+playlist dumps, and exercise track matching offline. Updater tests cover version
+comparison, release selection from GitHub's list JSON, installer asset choice, and
+downloading/validating an installer from a local test server. Downloader tests cover
+Deezer/YouTube/SoundCloud response parsing without network access. Discord worker tests
+cover progress-bar timestamp math. The live playlist
+fetch, GitHub release API, LRCLIB metadata and free-source search tests are opt-in:
 
 ```powershell
 cargo test --lib fetches_a_live_public_playlist -- --ignored
+cargo test --lib reaches_the_github_release_api -- --ignored
 cargo test --lib live_lookup_recovers_messy_metadata -- --ignored
 cargo test --lib live_lookup_free_sources -- --ignored
 ```
